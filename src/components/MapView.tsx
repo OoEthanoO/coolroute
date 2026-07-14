@@ -14,6 +14,8 @@ interface Props {
   end: [number, number] | null;
   fastRoute: RouteSegment[] | null;
   coolRoute: RouteSegment[] | null;
+  /** every edge of the walking network, colored by exposure; null hides the layer */
+  heatmap: RouteSegment[] | null;
   onMapClick: (lat: number, lng: number) => void;
 }
 
@@ -33,11 +35,13 @@ function pinIcon(label: string, bg: string) {
   });
 }
 
-export default function MapView({ start, end, fastRoute, coolRoute, onMapClick }: Props) {
+export default function MapView({ start, end, fastRoute, coolRoute, heatmap, onMapClick }: Props) {
   const divRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const markersRef = useRef<L.LayerGroup | null>(null);
   const routesRef = useRef<L.LayerGroup | null>(null);
+  const heatRef = useRef<L.LayerGroup | null>(null);
+  const heatRendererRef = useRef<L.Canvas | null>(null);
   const clickRef = useRef(onMapClick);
   useEffect(() => {
     clickRef.current = onMapClick;
@@ -51,6 +55,11 @@ export default function MapView({ start, end, fastRoute, coolRoute, onMapClick }
       maxZoom: 19,
     }).addTo(map);
     map.on("click", (ev: L.LeafletMouseEvent) => clickRef.current(ev.latlng.lat, ev.latlng.lng));
+    // heatmap sits below routes (overlayPane is 400) and renders on canvas: ~10k
+    // polylines are far too many for Leaflet's default SVG renderer
+    map.createPane("heat").style.zIndex = "350";
+    heatRendererRef.current = L.canvas({ pane: "heat", padding: 0.3 });
+    heatRef.current = L.layerGroup().addTo(map);
     markersRef.current = L.layerGroup().addTo(map);
     routesRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
@@ -59,6 +68,24 @@ export default function MapView({ start, end, fastRoute, coolRoute, onMapClick }
     ro.observe(divRef.current);
     return () => { ro.disconnect(); map.remove(); mapRef.current = null; };
   }, []);
+
+  useEffect(() => {
+    const g = heatRef.current;
+    const renderer = heatRendererRef.current;
+    if (!g || !renderer) return;
+    g.clearLayers();
+    if (!heatmap) return;
+    for (const seg of heatmap) {
+      L.polyline(seg.latlngs, {
+        renderer,
+        pane: "heat",
+        color: exposureColor(seg.exposure),
+        weight: 2.5,
+        opacity: 0.75,
+        interactive: false,
+      }).addTo(g);
+    }
+  }, [heatmap]);
 
   useEffect(() => {
     const g = markersRef.current;
@@ -86,8 +113,32 @@ export default function MapView({ start, end, fastRoute, coolRoute, onMapClick }
         }).addTo(g);
       }
     }
-    const fitTargets = (coolRoute ?? fastRoute)?.flatMap((s) => s.latlngs);
-    if (fitTargets && fitTargets.length > 1) {
+    // dotted connectors from the pins to where the walking network actually
+    // starts, so an off-network pin doesn't look like a broken route
+    const route = coolRoute ?? fastRoute;
+    if (route && route.length > 0) {
+      const first = route[0].latlngs[0];
+      const last = route[route.length - 1].latlngs[1];
+      for (const [pin, endpoint] of [
+        [start, first],
+        [end, last],
+      ] as const) {
+        if (pin) {
+          L.polyline([pin, endpoint], {
+            color: "#64748b",
+            weight: 2.5,
+            dashArray: "1 7",
+            opacity: 0.9,
+          }).addTo(g);
+        }
+      }
+    }
+    const fitTargets = [
+      ...((coolRoute ?? fastRoute)?.flatMap((s) => s.latlngs) ?? []),
+      ...(start ? [start] : []),
+      ...(end ? [end] : []),
+    ];
+    if (fitTargets.length > 1) {
       const raf = requestAnimationFrame(() => {
         if (mapRef.current !== map) return; // map was torn down before the frame fired
         map.invalidateSize();
@@ -95,7 +146,7 @@ export default function MapView({ start, end, fastRoute, coolRoute, onMapClick }
       });
       return () => cancelAnimationFrame(raf);
     }
-  }, [fastRoute, coolRoute]);
+  }, [fastRoute, coolRoute, start, end]);
 
   return <div ref={divRef} className="h-full w-full" />;
 }

@@ -53,6 +53,18 @@ function makeGrid() {
   };
 }
 
+// wrap a polygon with its bounding box so inAny can reject cheaply
+function withBbox(poly) {
+  let s = 90, w = 180, n = -90, e = -180;
+  for (const p of poly) {
+    if (p.lat < s) s = p.lat;
+    if (p.lat > n) n = p.lat;
+    if (p.lon < w) w = p.lon;
+    if (p.lon > e) e = p.lon;
+  }
+  return { poly, s, w, n, e };
+}
+
 // ---- tree points: individual trees + sampled tree rows; wood polygons kept separate ----
 const treeGrid = makeGrid();
 const woodPolys = [];
@@ -68,11 +80,11 @@ for (const el of treesRaw) {
         for (let s = 0; s <= n; s++)
           treeGrid.add(a.lat + ((b.lat - a.lat) * s) / n, a.lon + ((b.lon - a.lon) * s) / n, 1);
       }
-    } else woodPolys.push(el.geometry);
+    } else woodPolys.push(withBbox(el.geometry));
   }
 }
 
-const greenPolys = green.filter((el) => el.geometry).map((el) => el.geometry);
+const greenPolys = green.filter((el) => el.geometry).map((el) => withBbox(el.geometry));
 
 function pointInPoly(lat, lon, poly) {
   let inside = false;
@@ -82,7 +94,10 @@ function pointInPoly(lat, lon, poly) {
   }
   return inside;
 }
-const inAny = (lat, lon, polys) => polys.some((p) => pointInPoly(lat, lon, p));
+const inAny = (lat, lon, polys) =>
+  polys.some(
+    (P) => lat >= P.s && lat <= P.n && lon >= P.w && lon <= P.e && pointInPoly(lat, lon, P.poly)
+  );
 
 // ---- building vertices, tagged with building id for distinct-building counting ----
 const bldgGrid = makeGrid();
@@ -176,8 +191,8 @@ const keptEdges = edges.filter(([a, b]) => comp[a] === main && comp[b] === main)
 
 const out = {
   meta: {
-    area: "Claremont, CA",
-    bbox: [34.085, -117.728, 34.112, -117.698],
+    area: "Greater Claremont, CA (incl. La Verne, Pomona, Upland, Montclair edges)",
+    bbox: [34.06, -117.76, 34.15, -117.67],
     nodes: keptNodes.length,
     edges: keptEdges.length,
     features: "edge = [a, b, lenM, bearingDeg, treeScore0to10, bldgScore0to10, parkFlag, roadClass(0 path|1 quiet|2 arterial)]",

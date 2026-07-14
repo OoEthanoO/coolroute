@@ -2,10 +2,12 @@
 
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Graph, type GraphJson } from "@/lib/graph";
+import { Graph, haversineM, type GraphJson } from "@/lib/graph";
+import { fetchWeather, type Weather } from "@/lib/weather";
 import { sunAt } from "@/lib/solar";
 import { exposure, heatCost, tempFactor, WALK_SPEED_MPS } from "@/lib/heat";
 import type { RouteSegment } from "@/components/MapView";
+import SearchBox from "@/components/SearchBox";
 
 const MapView = dynamic(() => import("@/components/MapView"), {
   ssr: false,
@@ -25,12 +27,6 @@ const PRESETS: { label: string; from: LatLng; to: LatLng }[] = [
   { label: "Pomona → Pitzer", from: [34.0972, -117.7141], to: [34.1029, -117.7047] },
   { label: "Scripps → Village", from: [34.1033, -117.7118], to: [34.0953, -117.7198] },
 ];
-
-interface Weather {
-  tempF: number;
-  apparentF: number;
-  uv: number;
-}
 
 interface RouteStats {
   distM: number;
@@ -55,25 +51,29 @@ export default function Home() {
   const [useNow, setUseNow] = useState(false);
   const [hour, setHour] = useState(14); // 2 pm default: peak heat, demo-friendly
   const [heatWeight, setHeatWeight] = useState(3);
+  const [heatmapOn, setHeatmapOn] = useState(false);
 
   useEffect(() => {
     fetch("/graph.json")
       .then((r) => r.json())
       .then((data: GraphJson) => setGraph(new Graph(data)))
       .catch(() => setGraphErr("Could not load the walking network."));
-    fetch(
-      "https://api.open-meteo.com/v1/forecast?latitude=34.0967&longitude=-117.7198&current=temperature_2m,apparent_temperature,uv_index&temperature_unit=fahrenheit"
-    )
-      .then((r) => r.json())
-      .then((d) =>
-        setWeather({
-          tempF: d.current.temperature_2m,
-          apparentF: d.current.apparent_temperature,
-          uv: d.current.uv_index,
-        })
-      )
-      .catch(() => setWeather(null)); // model falls back to a neutral heat factor
   }, []);
+
+  // Weather follows point A (rounded to ~2 km buckets so we don't refetch on
+  // every small pin move). Null weather just means a neutral heat factor.
+  const wPos = points.start ?? CENTER;
+  const wLat = Math.round(wPos[0] * 50) / 50;
+  const wLng = Math.round(wPos[1] * 50) / 50;
+  useEffect(() => {
+    let alive = true;
+    fetchWeather(wLat, wLng).then((w) => {
+      if (alive) setWeather(w);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [wLat, wLng]);
 
   const sunDate = useMemo(() => {
     const d = new Date();
@@ -89,6 +89,10 @@ export default function Home() {
     const a = graph.nearest(start[0], start[1]);
     const b = graph.nearest(end[0], end[1]);
     if (a === b) return null;
+    const snapM = Math.max(
+      haversineM(start, graph.nodes[a]),
+      haversineM(end, graph.nodes[b])
+    );
     const fast = graph.shortestPath(a, b, (e) => e.len);
     const cool = graph.shortestPath(a, b, (e) => heatCost(e, sun, heatWeight));
     if (!fast || !cool) return null;
@@ -117,8 +121,16 @@ export default function Home() {
       };
       return { segments, stats };
     };
-    return { fast: build(fast), cool: build(cool) };
+    return { fast: build(fast), cool: build(cool), snapM };
   }, [graph, points, sun, heatWeight, weather]);
+
+  const heatmapSegs = useMemo<RouteSegment[] | null>(() => {
+    if (!heatmapOn || !graph) return null;
+    return graph.edges.map((e) => ({
+      latlngs: [graph.nodes[e.a], graph.nodes[e.b]],
+      exposure: exposure(e, sun),
+    }));
+  }, [heatmapOn, graph, sun]);
 
   const onMapClick = useCallback((lat: number, lng: number) => {
     setPoints(({ start, end }) => {
@@ -143,13 +155,28 @@ export default function Home() {
             <span className="ml-2 align-middle text-lg">🌳☀️</span>
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            Walk Claremont by shade, not just distance. Click the map to set{" "}
+            Walk Claremont by shade, not just distance. Search below or click the map to set{" "}
             <b className="text-teal-700">A</b> and <b className="text-violet-700">B</b>.
           </p>
         </header>
 
+        <section className="space-y-2">
+          <SearchBox
+            label="A"
+            accent="text-teal-700"
+            placeholder="From — e.g. Claremont Village"
+            onSelect={(lat, lng) => setPoints((p) => ({ ...p, start: [lat, lng] }))}
+          />
+          <SearchBox
+            label="B"
+            accent="text-violet-700"
+            placeholder="To — e.g. Harvey Mudd College"
+            onSelect={(lat, lng) => setPoints((p) => ({ ...p, end: [lat, lng] }))}
+          />
+        </section>
+
         <section className="flex gap-2 text-sm">
-          <div className="flex-1 rounded-lg bg-orange-50 px-3 py-2">
+          <div className="flex-1 rounded-lg bg-orange-50 px-3 py-2" title={weather?.source}>
             <div className="text-xs text-slate-500">Right now</div>
             <div className="font-semibold">
               {weather ? `${Math.round(weather.tempF)}°F` : "—"}
@@ -159,10 +186,11 @@ export default function Home() {
                 </span>
               )}
             </div>
+            {weather && <div className="text-[10px] leading-tight text-slate-400">{weather.source}</div>}
           </div>
           <div className="flex-1 rounded-lg bg-amber-50 px-3 py-2">
             <div className="text-xs text-slate-500">UV index</div>
-            <div className="font-semibold">{weather ? weather.uv.toFixed(1) : "—"}</div>
+            <div className="font-semibold">{weather?.uv != null ? weather.uv.toFixed(1) : "—"}</div>
           </div>
           <div className="flex-1 rounded-lg bg-sky-50 px-3 py-2">
             <div className="text-xs text-slate-500">Sun altitude</div>
@@ -196,6 +224,28 @@ export default function Home() {
           </div>
         </section>
 
+        <section className="rounded-xl border border-slate-200 p-3">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-semibold">🔥 Heatmap mode</div>
+              <p className="text-xs text-slate-500">
+                Color every path in town by sun exposure at this time.
+              </p>
+            </div>
+            <button
+              role="switch"
+              aria-checked={heatmapOn}
+              aria-label="Toggle heatmap mode"
+              onClick={() => setHeatmapOn((v) => !v)}
+              className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${heatmapOn ? "bg-emerald-600" : "bg-slate-300"}`}
+            >
+              <span
+                className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${heatmapOn ? "translate-x-5" : ""}`}
+              />
+            </button>
+          </div>
+        </section>
+
         <section>
           <div className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-slate-400">
             Try a campus walk
@@ -224,6 +274,13 @@ export default function Home() {
 
         {f && c && (
           <>
+            {result!.snapM > 400 && (
+              <section className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800">
+                ⚠️ A pin is {(result!.snapM / 1000).toFixed(1)} km outside the covered walking
+                network (greater Claremont). The dotted line shows the gap; the route starts from
+                the nearest covered path.
+              </section>
+            )}
             <section className="rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 p-3 text-white shadow">
               <div className="text-2xl font-extrabold">
                 {sunSaved > 0 ? `${sunSaved}% less sun` : "Already the coolest path"}
@@ -302,6 +359,7 @@ export default function Home() {
           end={points.end}
           fastRoute={result?.fast.segments ?? null}
           coolRoute={result?.cool.segments ?? null}
+          heatmap={heatmapSegs}
           onMapClick={onMapClick}
         />
       </main>
