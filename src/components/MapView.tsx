@@ -14,8 +14,13 @@ interface Props {
   end: [number, number] | null;
   fastRoute: RouteSegment[] | null;
   coolRoute: RouteSegment[] | null;
-  /** every edge of the walking network, colored by exposure; null hides the layer */
-  heatmap: RouteSegment[] | null;
+  /**
+   * Heatmap of the whole walking network, split so the static geometry can be
+   * projected once while exposures change with the sun: geom[i] is a segment's
+   * [[lat,lng],[lat,lng]], exposure[i] its current sun exposure. Null hides it.
+   */
+  heatmapGeom: [number, number][][] | null;
+  heatmapExposure: Float32Array | null;
   onMapClick: (lat: number, lng: number) => void;
 }
 
@@ -35,13 +40,23 @@ function pinIcon(label: string, bg: string) {
   });
 }
 
-export default function MapView({ start, end, fastRoute, coolRoute, heatmap, onMapClick }: Props) {
+export default function MapView({
+  start,
+  end,
+  fastRoute,
+  coolRoute,
+  heatmapGeom,
+  heatmapExposure,
+  onMapClick,
+}: Props) {
   const divRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const markersRef = useRef<L.LayerGroup | null>(null);
   const routesRef = useRef<L.LayerGroup | null>(null);
-  const heatRef = useRef<L.LayerGroup | null>(null);
-  const heatRendererRef = useRef<L.Canvas | null>(null);
+  const heatGeomRef = useRef<[number, number][][] | null>(null);
+  const heatWorldRef = useRef<Float64Array | null>(null); // cached projection of heatGeom
+  const heatExpRef = useRef<Float32Array | null>(null);
+  const heatRedrawRef = useRef<(() => void) | null>(null);
   const clickRef = useRef(onMapClick);
   useEffect(() => {
     clickRef.current = onMapClick;
@@ -55,37 +70,107 @@ export default function MapView({ start, end, fastRoute, coolRoute, heatmap, onM
       maxZoom: 19,
     }).addTo(map);
     map.on("click", (ev: L.LeafletMouseEvent) => clickRef.current(ev.latlng.lat, ev.latlng.lng));
-    // heatmap sits below routes (overlayPane is 400) and renders on canvas: ~10k
-    // polylines are far too many for Leaflet's default SVG renderer
+    // The heatmap is ~56k line segments — far too many for Leaflet path layers
+    // (even batched, Leaflet re-converts and re-projects every point per update,
+    // ~600ms a frame). Instead we stroke them straight onto one raw canvas:
+    // project + draw the whole network in a few tens of ms.
     map.createPane("heat").style.zIndex = "350";
-    heatRendererRef.current = L.canvas({ pane: "heat", padding: 0.3 });
-    heatRef.current = L.layerGroup().addTo(map);
+    const heatCanvas = document.createElement("canvas");
+    heatCanvas.style.pointerEvents = "none";
+    map.getPane("heat")!.appendChild(heatCanvas);
+
+    const REF_ZOOM = 15;
+    const redrawHeat = () => {
+      const geom = heatGeomRef.current;
+      const exp = heatExpRef.current;
+      const size = map.getSize();
+      const dpr = window.devicePixelRatio || 1;
+      // panes translate as the map pans; re-pin the canvas to the viewport
+      L.DomUtil.setPosition(heatCanvas, map.containerPointToLayerPoint([0, 0]));
+      heatCanvas.width = size.x * dpr;
+      heatCanvas.height = size.y * dpr;
+      heatCanvas.style.width = `${size.x}px`;
+      heatCanvas.style.height = `${size.y}px`;
+      const ctx = heatCanvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, size.x, size.y);
+      if (!geom || !exp) return;
+      // Project the (static) geometry once into world pixels at a fixed zoom;
+      // every redraw after that is pure scale-and-offset arithmetic.
+      if (!heatWorldRef.current) {
+        const w = new Float64Array(geom.length * 4);
+        for (let i = 0; i < geom.length; i++) {
+          const p0 = map.project(geom[i][0], REF_ZOOM);
+          const p1 = map.project(geom[i][1], REF_ZOOM);
+          w[i * 4] = p0.x; w[i * 4 + 1] = p0.y; w[i * 4 + 2] = p1.x; w[i * 4 + 3] = p1.y;
+        }
+        heatWorldRef.current = w;
+      }
+      const w = heatWorldRef.current;
+      const s = Math.pow(2, map.getZoom() - REF_ZOOM);
+      const origin = map.getPixelOrigin();
+      const paneOff = map.layerPointToContainerPoint(L.point(0, 0));
+      const ox = paneOff.x - origin.x;
+      const oy = paneOff.y - origin.y;
+      ctx.lineWidth = 2.5;
+      ctx.globalAlpha = 0.75;
+      ctx.lineCap = "round";
+      // group segments by quantized exposure so each color strokes as one path
+      const BUCKETS = 20;
+      const byBucket: number[][] = Array.from({ length: BUCKETS }, () => []);
+      for (let i = 0; i < exp.length; i++) {
+        const b = Math.min(BUCKETS - 1, Math.max(0, Math.floor(exp[i] * BUCKETS)));
+        byBucket[b].push(i);
+      }
+      for (let b = 0; b < BUCKETS; b++) {
+        if (!byBucket[b].length) continue;
+        ctx.strokeStyle = exposureColor((b + 0.5) / BUCKETS);
+        ctx.beginPath();
+        for (const i of byBucket[b]) {
+          const x0 = w[i * 4] * s + ox, y0 = w[i * 4 + 1] * s + oy;
+          const x1 = w[i * 4 + 2] * s + ox, y1 = w[i * 4 + 3] * s + oy;
+          if (
+            (x0 < 0 && x1 < 0) || (x0 > size.x && x1 > size.x) ||
+            (y0 < 0 && y1 < 0) || (y0 > size.y && y1 > size.y)
+          )
+            continue; // off-screen
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+        }
+        ctx.stroke();
+      }
+    };
+    heatRedrawRef.current = redrawHeat;
+    map.on("moveend zoomend resize", redrawHeat);
+    // the canvas isn't scaled during the zoom animation, so hide it until zoomend
+    map.on("zoomstart", () => { heatCanvas.style.display = "none"; });
+    map.on("zoomend", () => { heatCanvas.style.display = ""; });
+
     markersRef.current = L.layerGroup().addTo(map);
     routesRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
     // The container starts at zero size under flex + dynamic import; keep Leaflet in sync.
     const ro = new ResizeObserver(() => map.invalidateSize());
     ro.observe(divRef.current);
-    return () => { ro.disconnect(); map.remove(); mapRef.current = null; };
+    return () => {
+      ro.disconnect();
+      heatRedrawRef.current = null;
+      map.remove(); // also tears down panes and the heat canvas
+      mapRef.current = null;
+    };
   }, []);
 
   useEffect(() => {
-    const g = heatRef.current;
-    const renderer = heatRendererRef.current;
-    if (!g || !renderer) return;
-    g.clearLayers();
-    if (!heatmap) return;
-    for (const seg of heatmap) {
-      L.polyline(seg.latlngs, {
-        renderer,
-        pane: "heat",
-        color: exposureColor(seg.exposure),
-        weight: 2.5,
-        opacity: 0.75,
-        interactive: false,
-      }).addTo(g);
-    }
-  }, [heatmap]);
+    heatGeomRef.current = heatmapGeom;
+    heatWorldRef.current = null; // geometry changed -> reproject on next draw
+    heatRedrawRef.current?.();
+  }, [heatmapGeom]);
+
+  useEffect(() => {
+    heatExpRef.current = heatmapExposure;
+    heatRedrawRef.current?.();
+  }, [heatmapExposure]);
 
   useEffect(() => {
     const g = markersRef.current;

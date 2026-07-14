@@ -124,12 +124,15 @@ export default function Home() {
     return { fast: build(fast), cool: build(cool), snapM };
   }, [graph, points, sun, heatWeight, weather]);
 
-  const heatmapSegs = useMemo<RouteSegment[] | null>(() => {
+  // geometry is stable while the heatmap is on; only exposures track the sun
+  const heatmapGeom = useMemo<[number, number][][] | null>(() => {
     if (!heatmapOn || !graph) return null;
-    return graph.edges.map((e) => ({
-      latlngs: [graph.nodes[e.a], graph.nodes[e.b]],
-      exposure: exposure(e, sun),
-    }));
+    return graph.edges.map((e) => [graph.nodes[e.a], graph.nodes[e.b]]);
+  }, [heatmapOn, graph]);
+
+  const heatmapExposure = useMemo<Float32Array | null>(() => {
+    if (!heatmapOn || !graph) return null;
+    return Float32Array.from(graph.edges, (e) => exposure(e, sun));
   }, [heatmapOn, graph, sun]);
 
   const onMapClick = useCallback((lat: number, lng: number) => {
@@ -359,7 +362,8 @@ export default function Home() {
           end={points.end}
           fastRoute={result?.fast.segments ?? null}
           coolRoute={result?.cool.segments ?? null}
-          heatmap={heatmapSegs}
+          heatmapGeom={heatmapGeom}
+          heatmapExposure={heatmapExposure}
           onMapClick={onMapClick}
         />
       </main>
