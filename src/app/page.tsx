@@ -1,65 +1,350 @@
-import Image from "next/image";
+"use client";
+
+import dynamic from "next/dynamic";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Graph, type GraphJson } from "@/lib/graph";
+import { sunAt } from "@/lib/solar";
+import { exposure, heatCost, tempFactor, WALK_SPEED_MPS } from "@/lib/heat";
+import type { RouteSegment } from "@/components/MapView";
+
+const MapView = dynamic(() => import("@/components/MapView"), {
+  ssr: false,
+  loading: () => (
+    <div className="flex h-full w-full items-center justify-center bg-slate-100 text-slate-500">
+      Loading map…
+    </div>
+  ),
+});
+
+const CENTER: [number, number] = [34.0985, -117.7125];
+
+type LatLng = [number, number];
+
+const PRESETS: { label: string; from: LatLng; to: LatLng }[] = [
+  { label: "Village → Harvey Mudd", from: [34.0953, -117.7198], to: [34.1062, -117.7104] },
+  { label: "Pomona → Pitzer", from: [34.0972, -117.7141], to: [34.1029, -117.7047] },
+  { label: "Scripps → Village", from: [34.1033, -117.7118], to: [34.0953, -117.7198] },
+];
+
+interface Weather {
+  tempF: number;
+  apparentF: number;
+  uv: number;
+}
+
+interface RouteStats {
+  distM: number;
+  minutes: number;
+  sunM: number;
+  shadePct: number;
+  heatLoad: number;
+}
+
+function fmtDist(m: number) {
+  return m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(2)} km`;
+}
 
 export default function Home() {
+  const [graph, setGraph] = useState<Graph | null>(null);
+  const [graphErr, setGraphErr] = useState<string | null>(null);
+  const [weather, setWeather] = useState<Weather | null>(null);
+  const [points, setPoints] = useState<{ start: LatLng | null; end: LatLng | null }>({
+    start: PRESETS[0].from,
+    end: PRESETS[0].to,
+  });
+  const [useNow, setUseNow] = useState(false);
+  const [hour, setHour] = useState(14); // 2 pm default: peak heat, demo-friendly
+  const [heatWeight, setHeatWeight] = useState(3);
+
+  useEffect(() => {
+    fetch("/graph.json")
+      .then((r) => r.json())
+      .then((data: GraphJson) => setGraph(new Graph(data)))
+      .catch(() => setGraphErr("Could not load the walking network."));
+    fetch(
+      "https://api.open-meteo.com/v1/forecast?latitude=34.0967&longitude=-117.7198&current=temperature_2m,apparent_temperature,uv_index&temperature_unit=fahrenheit"
+    )
+      .then((r) => r.json())
+      .then((d) =>
+        setWeather({
+          tempF: d.current.temperature_2m,
+          apparentF: d.current.apparent_temperature,
+          uv: d.current.uv_index,
+        })
+      )
+      .catch(() => setWeather(null)); // model falls back to a neutral heat factor
+  }, []);
+
+  const sunDate = useMemo(() => {
+    const d = new Date();
+    if (!useNow) d.setHours(Math.floor(hour), Math.round((hour % 1) * 60), 0, 0);
+    return d;
+  }, [useNow, hour]);
+
+  const sun = useMemo(() => sunAt(sunDate, CENTER[0], CENTER[1]), [sunDate]);
+
+  const result = useMemo(() => {
+    const { start, end } = points;
+    if (!graph || !start || !end) return null;
+    const a = graph.nearest(start[0], start[1]);
+    const b = graph.nearest(end[0], end[1]);
+    if (a === b) return null;
+    const fast = graph.shortestPath(a, b, (e) => e.len);
+    const cool = graph.shortestPath(a, b, (e) => heatCost(e, sun, heatWeight));
+    if (!fast || !cool) return null;
+
+    const tf = tempFactor(weather?.apparentF ?? null);
+    const build = (r: { nodePath: number[]; edgePath: number[] }) => {
+      const segments: RouteSegment[] = [];
+      let distM = 0,
+        sunM = 0;
+      for (let i = 0; i < r.edgePath.length; i++) {
+        const e = graph.edges[r.edgePath[i]];
+        const x = exposure(e, sun);
+        distM += e.len;
+        sunM += e.len * x;
+        segments.push({
+          latlngs: [graph.nodes[r.nodePath[i]], graph.nodes[r.nodePath[i + 1]]],
+          exposure: x,
+        });
+      }
+      const stats: RouteStats = {
+        distM,
+        minutes: distM / WALK_SPEED_MPS / 60,
+        sunM,
+        shadePct: distM > 0 ? (1 - sunM / distM) * 100 : 0,
+        heatLoad: Math.round((sunM * tf) / 10),
+      };
+      return { segments, stats };
+    };
+    return { fast: build(fast), cool: build(cool) };
+  }, [graph, points, sun, heatWeight, weather]);
+
+  const onMapClick = useCallback((lat: number, lng: number) => {
+    setPoints(({ start, end }) => {
+      if (start && end) return { start: [lat, lng], end: null }; // restart selection
+      if (!start) return { start: [lat, lng], end: null };
+      return { start, end: [lat, lng] };
+    });
+  }, []);
+
+  const night = sun.altitudeDeg <= 0;
+  const f = result?.fast.stats;
+  const c = result?.cool.stats;
+  const sunSaved = f && c && f.sunM > 0 ? Math.round((1 - c.sunM / f.sunM) * 100) : 0;
+  const extraMin = f && c ? c.minutes - f.minutes : 0;
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the page.tsx file.
+    <div className="flex h-dvh flex-col bg-slate-50 text-slate-900 md:flex-row">
+      <aside className="z-10 flex max-h-[55dvh] w-full flex-col gap-4 overflow-y-auto border-b border-slate-200 bg-white p-5 shadow-lg md:h-full md:max-h-none md:w-[390px] md:border-b-0 md:border-r">
+        <header>
+          <h1 className="text-2xl font-extrabold tracking-tight">
+            <span className="text-sky-600">Cool</span>Route
+            <span className="ml-2 align-middle text-lg">🌳☀️</span>
           </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
+          <p className="mt-1 text-sm text-slate-500">
+            Walk Claremont by shade, not just distance. Click the map to set{" "}
+            <b className="text-teal-700">A</b> and <b className="text-violet-700">B</b>.
           </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={16}
+        </header>
+
+        <section className="flex gap-2 text-sm">
+          <div className="flex-1 rounded-lg bg-orange-50 px-3 py-2">
+            <div className="text-xs text-slate-500">Right now</div>
+            <div className="font-semibold">
+              {weather ? `${Math.round(weather.tempF)}°F` : "—"}
+              {weather && (
+                <span className="ml-1 font-normal text-slate-500">
+                  feels {Math.round(weather.apparentF)}°
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="flex-1 rounded-lg bg-amber-50 px-3 py-2">
+            <div className="text-xs text-slate-500">UV index</div>
+            <div className="font-semibold">{weather ? weather.uv.toFixed(1) : "—"}</div>
+          </div>
+          <div className="flex-1 rounded-lg bg-sky-50 px-3 py-2">
+            <div className="text-xs text-slate-500">Sun altitude</div>
+            <div className="font-semibold">{night ? "Set 🌙" : `${Math.round(sun.altitudeDeg)}°`}</div>
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-slate-200 p-3">
+          <div className="flex items-center justify-between">
+            <label className="text-sm font-semibold">Time of walk</label>
+            <label className="flex items-center gap-1.5 text-xs text-slate-600">
+              <input type="checkbox" checked={useNow} onChange={(e) => setUseNow(e.target.checked)} />
+              use current time
+            </label>
+          </div>
+          <input
+            type="range"
+            min={5}
+            max={20}
+            step={0.25}
+            value={hour}
+            disabled={useNow}
+            onChange={(e) => setHour(Number(e.target.value))}
+            className="mt-2 w-full accent-sky-600 disabled:opacity-40"
+          />
+          <div className="text-center text-sm font-medium text-slate-700">
+            {useNow
+              ? new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+              : `${((Math.floor(hour) + 11) % 12) + 1}:${String(Math.round((hour % 1) * 60)).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`}
+            {night && <span className="ml-2 text-slate-400">(sun is down — everything is “shade”)</span>}
+          </div>
+        </section>
+
+        <section>
+          <div className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-slate-400">
+            Try a campus walk
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {PRESETS.map((p) => (
+              <button
+                key={p.label}
+                onClick={() => setPoints({ start: p.from, end: p.to })}
+                className="rounded-full border border-slate-300 px-3 py-1 text-xs font-medium hover:border-sky-500 hover:text-sky-700"
+              >
+                {p.label}
+              </button>
+            ))}
+            <button
+              onClick={() => setPoints({ start: null, end: null })}
+              className="rounded-full border border-red-200 px-3 py-1 text-xs font-medium text-red-600 hover:bg-red-50"
+            >
+              clear
+            </button>
+          </div>
+        </section>
+
+        {graphErr && <p className="text-sm text-red-600">{graphErr}</p>}
+        {!graph && !graphErr && <p className="text-sm text-slate-400">Loading walking network…</p>}
+
+        {f && c && (
+          <>
+            <section className="rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 p-3 text-white shadow">
+              <div className="text-2xl font-extrabold">
+                {sunSaved > 0 ? `${sunSaved}% less sun` : "Already the coolest path"}
+              </div>
+              <div className="text-sm opacity-90">
+                {sunSaved > 0
+                  ? `for ${extraMin < 0.5 ? "almost no" : `only ${extraMin.toFixed(0)} min`} extra walking`
+                  : "The fastest route is also the shadiest here."}
+              </div>
+            </section>
+
+            <section className="grid grid-cols-2 gap-2">
+              <RouteCard
+                title="Fastest route"
+                subtitle="what a normal map gives you"
+                stats={f}
+                accent="border-slate-300"
+                badge="─ ─ gray dashed line"
+              />
+              <RouteCard
+                title="CoolRoute"
+                subtitle="optimized for shade"
+                stats={c}
+                accent="border-emerald-400"
+                badge="■ line colored by sun exposure"
+                highlight
+              />
+            </section>
+
+            <section className="rounded-xl border border-slate-200 p-3">
+              <div className="flex items-center justify-between text-sm">
+                <span className="font-semibold">Heat avoidance</span>
+                <span className="text-xs text-slate-500">
+                  {heatWeight === 0 ? "off" : heatWeight <= 2 ? "mild" : heatWeight <= 4 ? "strong" : "max"}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={6}
+                step={1}
+                value={heatWeight}
+                onChange={(e) => setHeatWeight(Number(e.target.value))}
+                className="mt-1 w-full accent-emerald-600"
+              />
+              <p className="mt-1 text-xs text-slate-500">
+                How many extra meters you’d walk to avoid one meter of full sun.
+              </p>
+            </section>
+          </>
+        )}
+
+        <section className="mt-auto space-y-2 pt-2">
+          <div className="flex items-center gap-2 text-xs text-slate-500">
+            <span>shaded</span>
+            <div
+              className="h-2 flex-1 rounded-full"
+              style={{
+                background:
+                  "linear-gradient(to right, hsl(140,78%,42%), hsl(70,78%,42%), hsl(0,78%,42%))",
+              }}
             />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
+            <span>full sun</span>
+          </div>
+          <p className="text-[11px] leading-snug text-slate-400">
+            Shade model: mapped trees + canopy priors, building shadows from 5,128 OSM footprints
+            vs. live sun angle, parks &amp; arterial heat islands. Map data © OpenStreetMap
+            contributors · Weather: Open-Meteo. Estimates for demo purposes.
+          </p>
+        </section>
+      </aside>
+
+      <main className="relative min-h-0 flex-1">
+        <MapView
+          start={points.start}
+          end={points.end}
+          fastRoute={result?.fast.segments ?? null}
+          coolRoute={result?.cool.segments ?? null}
+          onMapClick={onMapClick}
+        />
       </main>
+    </div>
+  );
+}
+
+function RouteCard({
+  title,
+  subtitle,
+  stats,
+  accent,
+  badge,
+  highlight,
+}: {
+  title: string;
+  subtitle: string;
+  stats: RouteStats;
+  accent: string;
+  badge: string;
+  highlight?: boolean;
+}) {
+  return (
+    <div className={`rounded-xl border-2 ${accent} ${highlight ? "bg-emerald-50/60" : "bg-white"} p-3`}>
+      <div className="text-sm font-bold">{title}</div>
+      <div className="text-[11px] text-slate-500">{subtitle}</div>
+      <dl className="mt-2 space-y-1 text-sm">
+        <Row k="Distance" v={fmtDist(stats.distM)} />
+        <Row k="Time" v={`${Math.max(1, Math.round(stats.minutes))} min`} />
+        <Row k="In direct sun" v={fmtDist(stats.sunM)} strong />
+        <Row k="Shade" v={`${Math.round(stats.shadePct)}%`} />
+        <Row k="Heat load" v={String(stats.heatLoad)} />
+      </dl>
+      <div className="mt-2 text-[10px] text-slate-400">{badge}</div>
+    </div>
+  );
+}
+
+function Row({ k, v, strong }: { k: string; v: string; strong?: boolean }) {
+  return (
+    <div className="flex justify-between">
+      <dt className="text-slate-500">{k}</dt>
+      <dd className={strong ? "font-bold" : "font-medium"}>{v}</dd>
     </div>
   );
 }
