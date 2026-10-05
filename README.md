@@ -110,4 +110,4 @@ src/app/page.tsx            UI: search, time slider, heatmap toggle, route compa
 - Building shadows use footprint proximity + sun geometry, not true 3D ray casting.
 - Scores are relative estimates for route comparison, not medical guidance.
 
-Map data © OpenStreetMap contributors · Weather by Open-Meteo · Tiles © CARTO
+Map data and tiles © OpenStreetMap contributors · Weather by Open-Meteo and NOAA/NWS
