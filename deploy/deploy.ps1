@@ -16,6 +16,13 @@ $Tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 $Curl = Join-Path $env:SystemRoot 'System32\curl.exe'
 $archive = $null
 
+function Get-Sha256([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '') }
+    finally { $hash.Dispose(); $stream.Dispose() }
+}
+
 function Invoke-Checked([string]$File, [string[]]$Arguments) {
     $saved = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -63,7 +70,7 @@ try {
             $code = $LASTEXITCODE
         } finally { $ErrorActionPreference = $saved }
         if ($code -ne 0 -or "$version".Trim() -notmatch '^[0-9a-f]{40}$') { throw 'Cannot verify rolled-back commit.' }
-        Test-Public "$version".Trim()
+        Test-Public ("$version".Trim())
         Write-Host "Rollback verified: https://$Domain"
         exit 0
     }
@@ -93,7 +100,7 @@ try {
     $uploadName = 'release-' + [guid]::NewGuid().ToString('N') + '.tgz'
     $archive = Join-Path $env:TEMP ('coolroute-' + $uploadName)
     Invoke-Checked $Tar @('-czf', $archive, '-C', $out, '.')
-    $sha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    $sha256 = Get-Sha256 $archive
 
     $prepare = @"
 `$ErrorActionPreference = 'Stop'

@@ -28,6 +28,13 @@ $BeginMarker = '# BEGIN CoolRoute (managed)'
 $EndMarker = '# END CoolRoute (managed)'
 $lock = $null
 
+function Get-Sha256([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '') }
+    finally { $hash.Dispose(); $stream.Dispose() }
+}
+
 function Invoke-Native([string]$File, [string[]]$Arguments) {
     # PowerShell 5.1 treats native stderr as errors under Stop; check exit codes.
     $saved = $ErrorActionPreference
@@ -132,7 +139,7 @@ try {
             -not (Test-Path -LiteralPath $archivePath -PathType Leaf)) {
             throw "Archive must be a file under $Incoming."
         }
-        if ((Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash -ne $ArchiveSha256) {
+        if ((Get-Sha256 $archivePath) -ne $ArchiveSha256) {
             throw 'Uploaded archive checksum mismatch.'
         }
         $listing = Invoke-Native $Tar @('-tzf', $archivePath)
