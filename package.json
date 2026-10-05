@@ -5,8 +5,9 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start",
     "lint": "eslint",
+    "check": "tsc --noEmit",
+    "deploy": "powershell -NoProfile -ExecutionPolicy Bypass -File deploy/deploy.ps1",
     "build:graph": "node scripts/build-graph.mjs data/osm"
   },
   "dependencies": {

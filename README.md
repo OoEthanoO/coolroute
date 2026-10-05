@@ -29,7 +29,8 @@ what it costs: "16% less sun for 1 minute of extra walking."
    Pins outside the covered network get a dotted connector to the nearest covered path
    plus a coverage warning.
 
-Everything is static + client-side: no backend, no API keys, deploys to Vercel as-is.
+Everything is static + client-side: no backend or API keys. Production is hosted on
+the Windows home server (`finprint-host`) at **https://coolroute.ethanyanxu.com**.
 
 ## Run it
 
@@ -40,9 +41,42 @@ npm run dev        # http://localhost:3000
 
 ## Deploy
 
-```bash
-npx vercel         # that's it — fully static output
+From a Windows development machine with SSH access to `finprint-host`:
+
+```powershell
+npm.cmd ci
+npm.cmd run deploy                # lint, typecheck, build, upload, activate, verify HTTPS
+npm.cmd run deploy -- -Rollback   # restore the previous working release
 ```
+
+Commit changes before deploying: production releases are stamped with the exact Git
+commit and the deploy command refuses a dirty working tree. Deployments are explicit;
+pushing to GitHub alone does not publish the home-server site.
+
+Next.js uses `output: "export"` and emits static files into `out/`. The existing
+SYSTEM `finprint-caddy` task serves those files and handles HTTPS, compression,
+HTTP redirects, and caching. No CoolRoute Node process or API credentials are needed
+on the server. Use `npm run dev` for local development; `next start` is not supported
+for static exports.
+
+`deploy/deploy.ps1` uploads only the build and `deploy/host.ps1` over SSH. The host
+keeps immutable releases, validates the shared Caddy configuration, verifies the
+served version with a trusted HTTPS certificate, and restores the previous
+configuration if activation fails. `https://coolroute.ethanyanxu.com/version.txt`
+reports the deployed commit. HTML and `graph.json` revalidate on each request;
+content-hashed Next.js assets are cached for one year.
+
+Host files live in `C:\ProgramData\CoolRoute`:
+
+- `Caddyfile`: site configuration, imported by the existing Finprint Caddyfile.
+- `releases/`: built releases, retained for rollback.
+- `state.json`: active and previous release names.
+- `logs/`: access logs, Caddy diagnostics, and the original configuration backup.
+
+DNS is a Cloudflare **DNS-only CNAME** from `coolroute.ethanyanxu.com` to
+`finprint.ethanyanxu.com`, which follows the existing home-IP updater. The old
+`coolroute-gamma.vercel.app` name belongs to Vercel and cannot point at this server.
+Automatic Vercel Git deployments are disabled in `vercel.json`.
 
 ## Rebuild the map data (optional)
 
